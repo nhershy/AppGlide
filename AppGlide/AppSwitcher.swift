@@ -83,10 +83,20 @@ final class AppSwitcher: NSObject {
         overlay.hide()
     }
 
+    /// Accessibility granted after launch: any current strip was built with
+    /// the over-inclusive CG fallback; rebuild it on the next invocation.
+    func accessibilityTrustDidChange() {
+        session = nil
+        commitTask?.cancel()
+        commitTask = nil
+        overlay.hide()
+    }
+
     /// Show the ring at its current state without stepping — fired when
     /// 3 fingers rest on the trackpad. Repeated peeks while the fingers stay
     /// down keep extending the HUD's auto-hide.
     func peek() {
+        pruneStaleSessionApps()
         if session == nil {
             session = makeSession()
         }
@@ -103,6 +113,7 @@ final class AppSwitcher: NSObject {
     /// defer.
     func handleSwipe(step: Int) {
         pendingActivationPID = nil
+        pruneStaleSessionApps()
         if session == nil {
             session = makeSession()
         }
@@ -307,12 +318,46 @@ final class AppSwitcher: NSObject {
                         ? Self.axHasWindows($0.processIdentifier, skippingMinimizedOnly: skipMinimized)
                         : windowPIDs.contains($0.processIdentifier))
         }
+        AppLog.log("session built (\(axTrusted ? "AX" : "CG fallback")): \(apps.count) apps")
         guard apps.count > 1 else { return nil }
         let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
         // index -1 when the frontmost app has no eligible windows: a swipe
         // toward older then lands on apps[0], a swipe toward newer no-ops.
         let index = apps.firstIndex { $0.processIdentifier == frontPID } ?? -1
         return Session(apps: apps, index: index)
+    }
+
+    /// Closing an app's last window fires no workspace notification, so a
+    /// dormant session can still hold windowless apps. When the carousel is
+    /// invoked with the HUD off screen, drop them — apps are only removed,
+    /// never reordered or added, so the frozen MRU order survives. Mid-browse
+    /// steps (HUD showing) skip the AX round-trips entirely. AX-only: the CG
+    /// fallback can't tell phantom windows from real ones anyway.
+    private func pruneStaleSessionApps() {
+        guard var s = session, !overlay.isShowing, AXIsProcessTrusted() else { return }
+        let skipMinimized = MinimizedAppBehavior.current() == .skip
+        let kept = s.apps.filter {
+            !$0.isTerminated
+                && Self.axHasWindows($0.processIdentifier, skippingMinimizedOnly: skipMinimized)
+        }
+        guard kept.count != s.apps.count else { return }
+        AppLog.log("session pruned: dropped \(s.apps.count - kept.count) windowless app(s)")
+        guard kept.count > 1 else {
+            // Below the 2-app floor; the caller rebuilds via makeSession.
+            session = nil
+            return
+        }
+        let selectedPID = s.apps.indices.contains(s.index) ? s.apps[s.index].processIdentifier : nil
+        if let selectedPID, let i = kept.firstIndex(where: { $0.processIdentifier == selectedPID }) {
+            s.index = i
+        } else {
+            // The selected app itself lost its windows: fall back to
+            // makeSession's convention — frontmost if eligible, else -1.
+            let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            s.index = kept.firstIndex { $0.processIdentifier == frontPID } ?? -1
+        }
+        s.apps = kept
+        session = s
     }
 
     /// The app's Accessibility window list. Visible, minimized, and

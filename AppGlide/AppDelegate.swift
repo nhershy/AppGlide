@@ -15,16 +15,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var mouseScrollMonitor: MouseScrollMonitor?
     private var mouseTouchMonitor: MouseTouchMonitor?
     private var clickCloseMonitor: ClickCloseMonitor?
+    private var trustPollTask: Task<Void, Never>?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let defaults = UserDefaults.standard
-        if !defaults.bool(forKey: PrefKey.hasShownSetup) {
+        let firstRun = !defaults.bool(forKey: PrefKey.hasShownSetup)
+        if firstRun {
             defaults.set(true, forKey: PrefKey.hasShownSetup)
-            // The system prompt also pre-adds AppGlide to the Accessibility
-            // list; afterwards the Settings Status section is the recovery path.
+        }
+        if !AXIsProcessTrusted() {
+            // Re-signing invalidates the TCC grant, so a one-shot first-run
+            // prompt is not enough: re-prompt every launch until granted. The
+            // system prompt also pre-adds AppGlide to the Accessibility list;
+            // the Settings Status section is the manual recovery path, and
+            // only the true first run auto-opens the Settings window.
+            AppLog.log("accessibility not trusted at launch; prompting")
             let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
             AXIsProcessTrustedWithOptions([promptKey: true] as CFDictionary)
-            SettingsWindowController.shared.show()
+            if firstRun {
+                SettingsWindowController.shared.show()
+            }
+            startTrustPolling()
         }
         reconcileLoginItem()
 
@@ -60,10 +71,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        trustPollTask?.cancel()
         clickCloseMonitor?.stop()
         mouseTouchMonitor?.stop()
         mouseScrollMonitor?.stop()
         gestureMonitor?.stop()
+    }
+
+    /// Untrusted at launch: poll until the user grants Accessibility so the
+    /// event taps and the accurate AX window filter recover without a relaunch.
+    private func startTrustPolling() {
+        trustPollTask?.cancel()
+        trustPollTask = Task { [weak self] in
+            while !Task.isCancelled, !AXIsProcessTrusted() {
+                try? await Task.sleep(for: .seconds(3))
+            }
+            guard !Task.isCancelled, let self else { return }
+            AppLog.log("accessibility granted; starting taps and rebuilding session")
+            self.mouseScrollMonitor?.start()
+            self.clickCloseMonitor?.start()
+            self.appSwitcher?.accessibilityTrustDidChange()
+            self.trustPollTask = nil
+        }
     }
 
     /// A login item registered from a build directory keeps pointing there.
