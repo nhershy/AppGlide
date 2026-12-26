@@ -14,9 +14,9 @@ final class FirstMouseHostingView: NSHostingView<AnyView> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
-/// Shared pin tracking across the app-switcher and music HUDs — hover or a
-/// held scroll-modifier key: any pin holds BOTH panels open; auto-hide
-/// resumes when the last pin clears.
+/// Shared pin tracking across the app-switcher and music HUDs — hover, a
+/// held scroll-modifier key, or a selection waiting on a release: any pin
+/// holds BOTH panels open; auto-hide resumes when the last pin clears.
 @MainActor
 final class HUDHoverState {
     static let shared = HUDHoverState()

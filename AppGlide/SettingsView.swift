@@ -4,7 +4,6 @@
 //
 
 import AppKit
-import ServiceManagement
 import SwiftUI
 
 final class SettingsWindowController {
@@ -47,15 +46,16 @@ struct SettingsView: View {
     @AppStorage(PrefKey.minimizedAppBehavior) private var minimizedBehavior = MinimizedAppBehavior.restore.rawValue
     @AppStorage(PrefKey.swipeDistance) private var swipeDistance = 0.08
     @AppStorage(PrefKey.glideStepDistance) private var glideStepDistance = 0.10
+    @AppStorage(PrefKey.commitTrigger) private var commitTrigger = CommitTrigger.release.rawValue
     @AppStorage(PrefKey.focusDelay) private var focusDelay = FocusDelayPref.defaultSeconds
     @AppStorage(PrefKey.hudDuration) private var hudDuration = 1.5
     @AppStorage(PrefKey.hapticsEnabled) private var hapticsEnabled = true
     @AppStorage(PrefKey.musicHUDEnabled) private var musicHUDEnabled = true
     @AppStorage(PrefKey.playlistSortOrder) private var playlistSortOrder = PlaylistSortOrder.recentlyPicked.rawValue
     @AppStorage(PrefKey.mouseScrollEnabled) private var mouseScrollEnabled = true
+    @AppStorage(PrefKey.mouseMusicEnabled) private var mouseMusicEnabled = true
     @AppStorage(PrefKey.mouseScrollModifier) private var mouseScrollModifier = MouseScrollModifier.option.rawValue
     @AppStorage(PrefKey.mouseStepDistance) private var mouseStepDistance = MouseScrollMonitor.Constants.stepDistance
-    @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @State private var status = SetupStatus.check()
     @State private var exclusionRows: [ExclusionRow] = []
     @State private var exclusionsExpanded = false
@@ -70,9 +70,20 @@ struct SettingsView: View {
                     buttonTitle: "Open Accessibility Settings",
                     url: SetupStatus.accessibilitySettingsURL
                 )
+                // Only while it matters: macOS has the gesture and there is
+                // a second desktop or full-screen app for it to act on.
+                if status.gestureConflict {
+                    StatusRow(
+                        ok: false,
+                        okText: "",
+                        problemText: "macOS also switches desktops with a 3-finger swipe",
+                        detail: "In Trackpad › More Gestures, set “Swipe between full-screen applications” to Four Fingers.",
+                        buttonTitle: "Open Trackpad Settings",
+                        url: SetupStatus.trackpadSettingsURL
+                    )
+                }
             }
             Section("Trackpad") {
-                Toggle("Invert swipe direction", isOn: $reverseDirection)
                 Toggle("Haptic feedback on each step", isOn: $hapticsEnabled)
                 NotchedSlider(
                     title: "Swipe distance",
@@ -93,14 +104,8 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
             }
             Section("Magic Mouse") {
-                Toggle("Hold modifier + scroll to glide", isOn: $mouseScrollEnabled)
+                Toggle("Hold modifier + scroll sideways to switch apps", isOn: $mouseScrollEnabled)
                 if mouseScrollEnabled {
-                    Picker("Modifier", selection: $mouseScrollModifier) {
-                        Text("⌥ Option").tag(MouseScrollModifier.option.rawValue)
-                        Text("⌘ Command").tag(MouseScrollModifier.command.rawValue)
-                        Text("⌃ Control").tag(MouseScrollModifier.control.rawValue)
-                    }
-                    .pickerStyle(.segmented)
                     NotchedSlider(
                         title: "Scroll distance per switch",
                         subtitle: "Scroll travel needed per app — shorter is more sensitive",
@@ -109,17 +114,43 @@ struct SettingsView: View {
                         format: { "\(Int($0)) pt" }
                     )
                 }
+                Toggle("Hold modifier + scroll down for Music controls", isOn: $mouseMusicEnabled)
+                    .disabled(!musicHUDEnabled)
+                if mouseScrollEnabled || (mouseMusicEnabled && musicHUDEnabled) {
+                    Picker("Modifier", selection: $mouseScrollModifier) {
+                        Text("⌥ Option").tag(MouseScrollModifier.option.rawValue)
+                        Text("⌘ Command").tag(MouseScrollModifier.command.rawValue)
+                        Text("⌃ Control").tag(MouseScrollModifier.control.rawValue)
+                    }
+                    .pickerStyle(.segmented)
+                    Text("While the modifier is held, scrolling goes to AppGlide instead of the window under the pointer.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
             Section("Switching") {
-                NotchedSlider(
-                    title: "Focus delay",
-                    subtitle: "Apps you browse past won't be raised or un-minimized until the selection holds still this long.",
-                    values: SliderCatalog.focusDelay,
-                    value: $focusDelay,
-                    format: { $0 < 0.05 ? "Instant" : String(format: "%.2f s", $0) },
-                    minLabel: "Instant",
-                    maxLabel: "Slow"
-                )
+                Picker("Switch to the selected app", selection: $commitTrigger) {
+                    Text("When I lift my fingers").tag(CommitTrigger.release.rawValue)
+                    Text("After a pause").tag(CommitTrigger.delay.rawValue)
+                }
+                .pickerStyle(.radioGroup)
+                if commitTrigger == CommitTrigger.delay.rawValue {
+                    NotchedSlider(
+                        title: "Focus delay",
+                        subtitle: "Apps you browse past won't be raised or un-minimized until the selection holds still this long.",
+                        values: SliderCatalog.focusDelay,
+                        value: $focusDelay,
+                        format: { $0 < 0.05 ? "Instant" : String(format: "%.2f s", $0) },
+                        minLabel: "Instant",
+                        maxLabel: "Slow"
+                    )
+                }
+                Text(commitTrigger == CommitTrigger.delay.rawValue
+                    ? "To back out, pull up or down on the trackpad mid-glide, before the delay runs out."
+                    : "Nothing is raised while you browse. With a mouse, letting go of the modifier key counts as the lift. To back out, pull up or down on the trackpad before lifting.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Toggle("Invert swipe direction", isOn: $reverseDirection)
                 Picker("When all of an app's windows are minimized", selection: $minimizedBehavior) {
                     Text("Unminimize on switch").tag(MinimizedAppBehavior.restore.rawValue)
                     Text("Skip in switcher").tag(MinimizedAppBehavior.skip.rawValue)
@@ -135,7 +166,7 @@ struct SettingsView: View {
                     minLabel: "Brief",
                     maxLabel: "Long"
                 )
-                Toggle("3-finger swipe down shows Music controls", isOn: $musicHUDEnabled)
+                Toggle("Swipe down shows Music controls", isOn: $musicHUDEnabled)
                 if musicHUDEnabled {
                     Picker("Order of the \u{201C}Add to Playlist\u{201D} menu", selection: $playlistSortOrder) {
                         Text("Recently picked first").tag(PlaylistSortOrder.recentlyPicked.rawValue)
@@ -145,19 +176,8 @@ struct SettingsView: View {
                 }
             }
             Section("General") {
-                Toggle("Pause switching", isOn: $isPaused)
-                Toggle("Launch at login", isOn: $launchAtLogin)
-                    .onChange(of: launchAtLogin) { _, enabled in
-                        do {
-                            if enabled {
-                                try SMAppService.mainApp.register()
-                            } else {
-                                try SMAppService.mainApp.unregister()
-                            }
-                        } catch {
-                            launchAtLogin = SMAppService.mainApp.status == .enabled
-                        }
-                    }
+                Toggle("Pause AppGlide", isOn: $isPaused)
+                LaunchAtLoginToggle("Launch at login")
             }
             Section("Excluded Apps") {
                 Button {
@@ -205,10 +225,12 @@ struct SettingsView: View {
         .frame(width: 440, height: 660)
         .onAppear {
             status = SetupStatus.check()
+            LaunchAtLogin.shared.refresh()
             loadExclusions()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
             status = SetupStatus.check()
+            LaunchAtLogin.shared.refresh()
             loadExclusions()
         }
     }
@@ -254,6 +276,8 @@ private struct StatusRow: View {
     let ok: Bool
     let okText: String
     let problemText: String
+    /// What to do about the problem, when one line cannot say it.
+    var detail: String?
     let buttonTitle: String
     let url: URL
 
@@ -261,7 +285,15 @@ private struct StatusRow: View {
         HStack {
             Image(systemName: ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                 .foregroundStyle(ok ? .green : .yellow)
-            Text(ok ? okText : problemText)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(ok ? okText : problemText)
+                if !ok, let detail {
+                    Text(detail)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
             Spacer()
             if !ok {
                 Button(buttonTitle) {

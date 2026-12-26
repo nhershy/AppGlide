@@ -45,6 +45,11 @@ enum PlaylistMRU {
 @MainActor
 final class MusicHUDModel: ObservableObject {
     @Published var state: MusicState = .notRunning
+    /// When `state` was read from Music. The playhead is drawn from
+    /// position + time since this, so it moves between the 1-second polls.
+    @Published var sampledAt = Date()
+    /// True while the panel is on screen; the playhead only ticks then.
+    @Published var isVisible = false
     @Published var artwork: NSImage?
     @Published var playlists: [String] = []
     /// Music-app volume 0–100; nil until the first refresh reports it.
@@ -64,6 +69,34 @@ private final class PlaylistMenuTarget: NSObject {
         if let name = sender.representedObject as? String {
             onSelect?(name)
         }
+    }
+}
+
+/// Receives Music's own "player state changed" broadcast (play, pause, track
+/// change). Selector-based on purpose: only that registration accepts
+/// `.deliverImmediately`, and without it AppKit holds distributed
+/// notifications back while the app is inactive — which a menu-bar agent
+/// always is.
+private final class PlayerInfoObserver: NSObject {
+    var onChange: (() -> Void)?
+
+    override init() {
+        super.init()
+        DistributedNotificationCenter.default().addObserver(
+            self,
+            selector: #selector(playerInfoChanged(_:)),
+            name: Notification.Name("com.apple.Music.playerInfo"),
+            object: nil,
+            suspensionBehavior: .deliverImmediately
+        )
+    }
+
+    deinit {
+        DistributedNotificationCenter.default().removeObserver(self)
+    }
+
+    @objc private func playerInfoChanged(_ note: Notification) {
+        onChange?()
     }
 }
 
@@ -87,9 +120,17 @@ final class MusicOverlay {
     /// showings would go unnoticed and the button would reopen green.
     private var stationMonitorTask: Task<Void, Never>?
     private let playlistMenuTarget = PlaylistMenuTarget()
+    private let playerInfoObserver = PlayerInfoObserver()
+    /// refreshNow coalescing: at most one out-of-band refresh in flight, and
+    /// requests arriving meanwhile collapse into one follow-up.
+    private var kickInFlight = false
+    private var kickAgain = false
 
     init(controller: MusicController) {
         self.controller = controller
+        // Track changes and play/pause made anywhere (Music itself, media
+        // keys, AirPods) show up at once instead of at the next poll.
+        playerInfoObserver.onChange = { [weak self] in self?.refreshNow() }
         HUDHoverState.shared.addObserver { [weak self] anyHovering in
             self?.sharedHoverChanged(anyHovering)
         }
@@ -163,6 +204,7 @@ final class MusicOverlay {
 
     func show() {
         model.volumeExpanded = false
+        model.isVisible = true
         let panel = ensurePanel()
         let size = NSSize(width: Self.hudWidth, height: Self.hudHeight)
         let screen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }
@@ -207,6 +249,7 @@ final class MusicOverlay {
         pollTask = nil
         startStationMonitorIfNeeded()
         model.volumeExpanded = false
+        model.isVisible = false
         HUDHoverState.shared.setHovering(false, for: "music")
         // Post at hide start so the carousel descends alongside the fade.
         NotificationCenter.default.post(
@@ -230,22 +273,59 @@ final class MusicOverlay {
     private func startPolling() {
         pollTask?.cancel()
         pollTask = Task { [weak self] in
-            // First tick also loads the playlists for the add-to menu.
-            if let self {
-                self.model.playlists = await self.controller.userPlaylists()
-            }
+            var playlistsLoaded = false
             while !Task.isCancelled {
                 guard let self else { return }
-                let (state, volume) = await self.controller.refresh()
-                self.model.state = state
-                if let volume { self.model.volume = volume }
-                if case .playing(let now) = state {
-                    self.model.artwork = await self.controller.artwork(for: now.persistentID)
-                } else {
-                    self.model.artwork = nil
+                await self.refreshOnce()
+                // Now-playing first, playlists second: the list is only
+                // needed once the add-to menu is opened, and fetching it
+                // ahead of the first refresh left the HUD showing whatever
+                // song was playing the last time it was open.
+                if !playlistsLoaded {
+                    playlistsLoaded = true
+                    self.model.playlists = await self.controller.userPlaylists()
                 }
                 try? await Task.sleep(for: .seconds(1))
             }
+        }
+    }
+
+    /// One read of Music's state into the model. Shared by the poll loop and
+    /// refreshNow; scripts run on one serial queue, so overlapping callers
+    /// still apply their results in the order they asked.
+    private func refreshOnce() async {
+        let (state, volume) = await controller.refresh()
+        model.sampledAt = Date()
+        model.state = state
+        if let volume { model.volume = volume }
+        guard case .playing(let now) = state else {
+            model.artwork = nil
+            return
+        }
+        let image = await controller.artwork(for: now.persistentID)
+        // A newer refresh may have landed during the fetch; never paint one
+        // song's artwork over another's.
+        if case .playing(let current) = model.state, current.persistentID == now.persistentID {
+            model.artwork = image
+        }
+    }
+
+    /// Refresh outside the poll cadence — after a button press, or when
+    /// Music announces a change — so the HUD reacts at once rather than up
+    /// to a second later.
+    private func refreshNow() {
+        guard isVisible else { return }
+        if kickInFlight {
+            kickAgain = true
+            return
+        }
+        kickInFlight = true
+        Task { [weak self] in
+            repeat {
+                self?.kickAgain = false
+                await self?.refreshOnce()
+            } while self?.kickAgain == true
+            self?.kickInFlight = false
         }
     }
 
@@ -265,6 +345,7 @@ final class MusicOverlay {
                 guard let self, !Task.isCancelled else { return }
                 guard self.controller.isStationLatched else { return }
                 let (state, volume) = await self.controller.refresh()
+                self.model.sampledAt = Date()
                 self.model.state = state
                 if let volume { self.model.volume = volume }
             }
@@ -312,6 +393,7 @@ final class MusicOverlay {
             controller: controller,
             onHover: { [weak self] hovering in self?.hoverChanged(hovering) },
             onInteract: { [weak self] in self?.userDidInteract() },
+            onRefresh: { [weak self] in self?.refreshNow() },
             onPlaylistMenu: { [weak self] onSelect in self?.showPlaylistMenu(onSelect: onSelect) }
         )
         let hosting = FirstMouseHostingView(rootView: AnyView(root))
@@ -346,6 +428,8 @@ private struct MusicHUDView: View {
     let controller: MusicController
     let onHover: (Bool) -> Void
     let onInteract: () -> Void
+    /// Re-read Music's state now instead of waiting for the next poll.
+    let onRefresh: () -> Void
     let onPlaylistMenu: (@escaping (String) -> Void) -> Void
 
     /// While set, the bar and elapsed label follow the drag instead of the
@@ -371,6 +455,11 @@ private struct MusicHUDView: View {
     /// current track) or the track changes.
     @State private var shuffleOverride: Bool?
     @State private var repeatOverride: RepeatMode?
+    /// Optimistic play/pause: the glyph flips on the click. Confirmation
+    /// normally arrives within a refresh; the failsafe covers a command
+    /// Music ignored, where it never would.
+    @State private var playingOverride: Bool?
+    @State private var playingOverrideTask: Task<Void, Never>?
     @State private var favoritedOverride: Bool?
     /// Optimistic Create Station: green immediately on click, bridging the
     /// few seconds until Music opens the deep link and the poll's isStation
@@ -435,6 +524,7 @@ private struct MusicHUDView: View {
                 favoritedOverride = nil
                 shuffleOverride = nil
                 repeatOverride = nil
+                playingOverride = nil
                 stationOverride = nil
                 libraryAdded = false
                 playlistAdded = false
@@ -453,6 +543,7 @@ private struct MusicHUDView: View {
             if let f = favoritedOverride, now.favorited == f { favoritedOverride = nil }
             if let s = shuffleOverride, now.shuffle == s { shuffleOverride = nil }
             if let r = repeatOverride, now.repeatMode == r { repeatOverride = nil }
+            if let p = playingOverride, now.isPlaying == p { playingOverride = nil }
             if stationOverride == true, now.isStation { stationOverride = nil }
         }
     }
@@ -594,10 +685,32 @@ private struct MusicHUDView: View {
         .clipShape(RoundedRectangle(cornerRadius: 14))
     }
 
+    /// The playhead advances on its own between polls: a quarter-second
+    /// timeline redraws just this row from the last sample plus elapsed
+    /// time. Parked (hourly) when hidden or not playing, and kept as one
+    /// view either way so a drag in progress is never torn down.
     private func progressBar(now: NowPlaying?) -> some View {
+        let ticking = model.isVisible && now?.isPlaying == true
+        return TimelineView(.periodic(from: .now, by: ticking ? 0.25 : 3600)) { context in
+            progressRow(now: now, position: livePosition(now, at: context.date))
+        }
+    }
+
+    /// Last sampled position carried forward to `date` while playing. The
+    /// carry is capped so a stalled poll can't run the playhead away.
+    private func livePosition(_ now: NowPlaying?, at date: Date) -> Double {
+        guard let now else { return 0 }
+        guard now.isPlaying else { return now.position }
+        let elapsed = min(max(date.timeIntervalSince(model.sampledAt), 0), 3)
+        let position = now.position + elapsed
+        return now.duration > 0 ? min(position, now.duration) : position
+    }
+
+    private func progressRow(now: NowPlaying?, position: Double) -> some View {
         let duration = now?.duration ?? 0
-        let fraction = scrubFraction ?? progressFraction(now)
-        let shownPosition = scrubFraction.map { $0 * duration } ?? (now?.position ?? 0)
+        let polledFraction = duration > 0 ? CGFloat(min(max(position / duration, 0), 1)) : 0
+        let fraction = scrubFraction ?? polledFraction
+        let shownPosition = scrubFraction.map { $0 * duration } ?? position
         let barActive = barHovering || scrubFraction != nil
         return HStack(spacing: 8) {
             Text(timeString(shownPosition))
@@ -635,9 +748,10 @@ private struct MusicHUDView: View {
                             scrubFraction = target
                             Task {
                                 await controller.seek(to: target * duration)
-                                // Hold the scrubbed position until the next
-                                // poll reflects it, so the bar doesn't snap back.
-                                try? await Task.sleep(for: .milliseconds(1200))
+                                onRefresh()
+                                // Hold the scrubbed position until a refresh
+                                // reflects it, so the bar doesn't snap back.
+                                try? await Task.sleep(for: .milliseconds(600))
                                 scrubFraction = nil
                             }
                         }
@@ -655,15 +769,25 @@ private struct MusicHUDView: View {
         let repeatMode = repeatOverride ?? (now?.repeatMode ?? .off)
         let favorited = favoritedOverride ?? (now?.favorited == true)
         let stationActive = stationOverride ?? (now?.isStation == true)
+        let playing = playingOverride ?? (now?.isPlaying == true)
         return HStack(spacing: 16) {
             controlButton("backward.fill") { await controller.previous() }
                 .help("Previous")
             controlButton(
-                now?.isPlaying == true ? "pause.fill" : "play.fill",
+                playing ? "pause.fill" : "play.fill",
                 size: 22,
                 hitSize: 34
-            ) { await controller.playPause() }
-                .help(now?.isPlaying == true ? "Pause" : "Play")
+            ) {
+                playingOverride = !playing
+                playingOverrideTask?.cancel()
+                playingOverrideTask = Task {
+                    try? await Task.sleep(for: .seconds(3))
+                    guard !Task.isCancelled else { return }
+                    playingOverride = nil
+                }
+                await controller.playPause()
+            }
+                .help(playing ? "Pause" : "Play")
             controlButton("forward.fill") { await controller.next() }
                 .help("Next")
             Spacer(minLength: 8)
@@ -796,7 +920,11 @@ private struct MusicHUDView: View {
     ) -> some View {
         ControlButton(symbol: symbol, size: size, hitSize: hitSize, tint: tint, enabled: enabled) {
             onInteract()
-            Task { await action() }
+            Task {
+                await action()
+                // Show the result now, not at the next poll.
+                onRefresh()
+            }
         }
     }
 
@@ -948,11 +1076,6 @@ private struct MusicHUDView: View {
         .shadow(color: glow.opacity(0.45), radius: 16)
         .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
         .transition(.blurReplace.combined(with: ScaleTransition(0.8)))
-    }
-
-    private func progressFraction(_ now: NowPlaying?) -> CGFloat {
-        guard let now, now.duration > 0 else { return 0 }
-        return CGFloat(min(max(now.position / now.duration, 0), 1))
     }
 
     private func timeString(_ seconds: Double) -> String {

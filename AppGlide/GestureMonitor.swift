@@ -16,13 +16,20 @@ nonisolated enum PrefKey {
     static let swipeDistance = "swipeDistance"
     static let glideStepDistance = "glideStepDistance"
     static let focusDelay = "focusDelay"
+    /// Not "activationMode": that key belonged to a removed feature and can
+    /// still hold a stale value in existing plists.
+    static let commitTrigger = "commitTrigger"
     static let hudDuration = "hudDuration"
     static let hapticsEnabled = "hapticsEnabled"
     static let excludedBundleIDs = "excludedBundleIDs"
     static let musicHUDEnabled = "musicHUDEnabled"
     static let playlistSortOrder = "playlistSortOrder"
     static let recentPlaylistPicks = "recentPlaylistPicks"
+    /// Mouse app switching only (sideways scroll + finger-rest peek). The key
+    /// predates the split from mouseMusicEnabled, hence the broad name.
     static let mouseScrollEnabled = "mouseScrollEnabled"
+    /// Modifier + scroll down toggles the music HUD, independent of switching.
+    static let mouseMusicEnabled = "mouseMusicEnabled"
     static let mouseScrollModifier = "mouseScrollModifier"
     static let mouseStepDistance = "mouseStepDistance"
     static let hasShownSetup = "hasShownSetup"
@@ -47,10 +54,23 @@ enum MinimizedAppBehavior: String {
     }
 }
 
-/// Stabilization delay: how long the selection must rest on an app before it
-/// activates. 0 = instant (legacy commit-on-settle behavior). Shared by
-/// AppSwitcher (commit timer), SwitcherOverlay (auto-hide clamp), and
-/// SettingsView (slider default).
+/// What activates the app the carousel is resting on.
+nonisolated enum CommitTrigger: String {
+    /// Letting go: fingers lift off the trackpad, or the mouse modifier is
+    /// released. Nothing is raised while browsing.
+    case release
+    /// The selection holding still for the focus delay.
+    case delay
+
+    static func current(_ defaults: UserDefaults = .standard) -> CommitTrigger {
+        CommitTrigger(rawValue: defaults.string(forKey: PrefKey.commitTrigger) ?? "") ?? .release
+    }
+}
+
+/// Stabilization delay for CommitTrigger.delay: how long the selection must
+/// rest on an app before it activates. 0 = instant (legacy commit-on-settle
+/// behavior). Shared by AppSwitcher (commit timer), SwitcherOverlay
+/// (auto-hide clamp), and SettingsView (slider default).
 nonisolated enum FocusDelayPref {
     static let defaultSeconds: Double = 0.75
 
@@ -83,6 +103,10 @@ final class GestureMonitor {
 
     private let switcher: AppSwitcher
     private var recognizer = SwipeGestureRecognizer()
+    /// The trackpad stepped the ring and its lift hasn't arrived yet. If the
+    /// stream is torn down in that window the lift never will, so stop()
+    /// backs the browse out instead of leaving it (and the HUD pin) hanging.
+    private var trackpadGlideOpen = false
     private var task: Task<Void, Never>?
     private var wakeObserver: NSObjectProtocol?
     private var wakeRecoveryTask: Task<Void, Never>?
@@ -118,6 +142,10 @@ final class GestureMonitor {
         // Fingers down at lid close never see their lift frame; drop any
         // latched tracking/failed state so the rebuilt stream starts clean.
         recognizer = SwipeGestureRecognizer()
+        if trackpadGlideOpen {
+            trackpadGlideOpen = false
+            switcher.cancelBrowse(feedback: false)
+        }
         OMSManager.shared.stopListening()
         // wakeObserver stays registered: stop() is also the first half of
         // restart(), and the only unconditional stop is at app termination.
@@ -152,14 +180,43 @@ final class GestureMonitor {
     }
 
     private func handle(_ frame: [OMSTouchData]) {
-        trackpadFingersDown = frame.filter { $0.state == .touching || $0.state == .making }.count
-        guard let direction = recognizer.consume(frame) else { return }
-        dispatch(direction)
+        let active = frame
+            .filter { $0.state == .touching || $0.state == .making }
+            .map { TouchPoint(x: $0.position.x, y: $0.position.y) }
+        trackpadFingersDown = active.count
+        guard let event = recognizer.consume(active) else { return }
+        switch event {
+        case .left, .right: trackpadGlideOpen = true
+        case .release, .cancel: trackpadGlideOpen = false
+        case .down, .peek: break
+        }
+        dispatch(event)
     }
 
     /// Shared routing for every input source (trackpad recognizer, mouse
     /// scroll): applies the pause/music/invert prefs in exactly one place.
-    func dispatch(_ direction: SwipeDirection) {
+    func dispatch(_ event: GestureEvent) {
+        // Endings run ahead of the pause and Mission Control guards: a
+        // browse that is already open must always be able to close, or its
+        // pending selection (and the HUD pin it holds) would be stranded.
+        if event == .cancel {
+            switcher.cancelBrowse()
+            return
+        }
+        if event == .release {
+            // Every 3-finger touch ends in a release; only one with a
+            // selection waiting is worth a Mission Control lookup.
+            guard switcher.hasPendingRelease else { return }
+            if MissionControlDetector.isActive() {
+                // The user went to Mission Control mid-glide; raising an
+                // app underneath it would yank them back out.
+                switcher.cancelBrowse(feedback: false)
+            } else {
+                switcher.commitOnRelease()
+            }
+            return
+        }
+
         let defaults = UserDefaults.standard
         guard !defaults.bool(forKey: PrefKey.isPaused) else { return }
         // While Mission Control is up, every gesture belongs to it — most
@@ -167,18 +224,18 @@ final class GestureMonitor {
         // music HUD.
         guard !MissionControlDetector.isActive() else { return }
 
-        if direction == .peek {
+        if event == .peek {
             switcher.peek()
             return
         }
-        if direction == .down {
+        if event == .down {
             guard defaults.object(forKey: PrefKey.musicHUDEnabled) as? Bool ?? true else { return }
             onMusicGesture?()
             return
         }
 
         // Swipe right → previous/older app (step +1), swipe left → newer (step -1).
-        var step = direction == .right ? 1 : -1
+        var step = event == .right ? 1 : -1
         if defaults.bool(forKey: PrefKey.reverseDirection) {
             step = -step
         }

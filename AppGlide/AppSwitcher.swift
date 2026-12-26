@@ -42,12 +42,27 @@ final class AppSwitcher: NSObject {
     private var suppressActivationEndUntil: ContinuousClock.Instant?
     private var lastSwipeAt: ContinuousClock.Instant?
     private var commitTask: Task<Void, Never>?
+    /// Lift-to-select: the cursor has moved and is waiting for the input to
+    /// let go (fingers lift / modifier release) before anything activates.
+    /// While set, both HUDs stay pinned, so a selection that is about to be
+    /// raised is always on screen — pending implies visible.
+    private var pendingRelease = false {
+        didSet {
+            guard pendingRelease != oldValue else { return }
+            HUDHoverState.shared.setHovering(pendingRelease, for: "pendingRelease")
+        }
+    }
     private let clock = ContinuousClock()
+
+    var hasPendingRelease: Bool { pendingRelease }
 
     override init() {
         super.init()
         overlay.onSelectApp = { [weak self] pid in self?.jumpToApp(pid) }
         overlay.onCloseApp = { [weak self] pid in self?.closeApp(pid) }
+        // The gear dismisses the carousel for Settings; a selection still
+        // waiting on a release must not then activate over that window.
+        overlay.onDismiss = { [weak self] in self?.cancelBrowse(feedback: false) }
         seedMRU()
         let center = NSWorkspace.shared.notificationCenter
         center.addObserver(
@@ -77,18 +92,22 @@ final class AppSwitcher: NSObject {
 
     @objc private func exclusionsDidChange() {
         // Rebuild the ring on the next swipe so exclusions apply immediately.
-        session = nil
-        commitTask?.cancel()
-        commitTask = nil
-        overlay.hide()
+        invalidateSession()
     }
 
     /// Accessibility granted after launch: any current strip was built with
     /// the over-inclusive CG fallback; rebuild it on the next invocation.
     func accessibilityTrustDidChange() {
+        invalidateSession()
+    }
+
+    /// Drop the strip so the next invocation rebuilds it, along with
+    /// anything still waiting to activate from it.
+    private func invalidateSession() {
         session = nil
         commitTask?.cancel()
         commitTask = nil
+        pendingRelease = false
         overlay.hide()
     }
 
@@ -106,11 +125,12 @@ final class AppSwitcher: NSObject {
 
     /// step: +1 = older in MRU, -1 = newer. Wraps around at the ends.
     ///
-    /// Swipes only move the cursor and HUD; the selection activates once it
-    /// has rested for the focus-delay pref, so browsing raises one app
-    /// instead of every app passed along the way. At 0 the legacy behavior
-    /// applies: an isolated swipe commits instantly and only rapid glides
-    /// defer.
+    /// Swipes only move the cursor and HUD, so browsing raises one app
+    /// instead of every app passed along the way. What activates the
+    /// selection depends on CommitTrigger: by default the input letting go
+    /// (commitOnRelease); otherwise the selection resting for the focus-delay
+    /// pref, where 0 is the legacy behavior — an isolated swipe commits
+    /// instantly and only rapid glides defer.
     func handleSwipe(step: Int) {
         pendingActivationPID = nil
         pruneStaleSessionApps()
@@ -140,21 +160,66 @@ final class AppSwitcher: NSObject {
         lastSwipeAt = now
         commitTask?.cancel()
         commitTask = nil
-        let delaySeconds = FocusDelayPref.seconds()
-        if delaySeconds > 0 {
-            scheduleCommit(after: .seconds(delaySeconds))
-        } else if isRapidGlide {
-            // Instant mode still defers mid-glide steps so a fast glide
-            // raises one app, not every app passed along the way.
-            scheduleCommit(after: Constants.settleDelay)
+        if CommitTrigger.current() == .release {
+            // No timer: the release (or a cancel) decides.
+            pendingRelease = true
         } else {
-            commitSelection()
+            pendingRelease = false  // the mode was switched mid-browse
+            let delaySeconds = FocusDelayPref.seconds()
+            if delaySeconds > 0 {
+                scheduleCommit(after: .seconds(delaySeconds))
+            } else if isRapidGlide {
+                // Instant mode still defers mid-glide steps so a fast glide
+                // raises one app, not every app passed along the way.
+                scheduleCommit(after: Constants.settleDelay)
+            } else {
+                commitSelection()
+            }
         }
 
         overlay.show(apps: s.apps, selectedIndex: s.index)
-        if UserDefaults.standard.object(forKey: PrefKey.hapticsEnabled) as? Bool ?? true {
+        if Self.hapticsEnabled {
             NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
         }
+    }
+
+    /// The input let go. In lift-to-select mode this is the moment the
+    /// selection activates; otherwise nothing is waiting and it's a no-op.
+    func commitOnRelease() {
+        guard pendingRelease else { return }
+        pendingRelease = false
+        commitSelection()
+    }
+
+    /// Back out of an uncommitted browse: the cursor returns to the app
+    /// that is actually frontmost and the carousel dismisses. A no-op when
+    /// nothing is waiting to activate, so a stray cancel never disturbs a
+    /// settled ring.
+    func cancelBrowse(feedback: Bool = true) {
+        guard pendingRelease || commitTask != nil else { return }
+        commitTask?.cancel()
+        commitTask = nil
+        if var s = session {
+            // -1 (frontmost not in the ring) matches makeSession's convention.
+            let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            s.index = s.apps.firstIndex { $0.processIdentifier == frontPID } ?? -1
+            session = s
+            if overlay.isShowing {
+                // Rotate the ring home while it fades, so the dismissal
+                // reads as "back where you started". Done before the pin
+                // clears: show() must not start a fresh auto-hide countdown.
+                overlay.show(apps: s.apps, selectedIndex: s.index)
+            }
+        }
+        pendingRelease = false
+        overlay.hide()
+        if feedback, Self.hapticsEnabled {
+            NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+        }
+    }
+
+    private static var hapticsEnabled: Bool {
+        UserDefaults.standard.object(forKey: PrefKey.hapticsEnabled) as? Bool ?? true
     }
 
     private func scheduleCommit(after delay: Duration) {
@@ -183,8 +248,11 @@ final class AppSwitcher: NSObject {
               let idx = s.apps.firstIndex(where: { $0.processIdentifier == pid }) else { return }
         let app = s.apps[idx]
         guard app.bundleIdentifier != "com.apple.finder" else { return }
+        // Quitting ends the pending switch too: the neighbour that slides
+        // into the slot was never chosen, so a lift must not raise it.
         commitTask?.cancel()
         commitTask = nil
+        pendingRelease = false
         if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
             // macOS auto-activates another app when the frontmost one exits;
             // that activation must not end the browsing session.
@@ -204,7 +272,7 @@ final class AppSwitcher: NSObject {
         s.index = min(s.index, s.apps.count - 1)  // index -1 (no eligible frontmost) survives
         session = s
         overlay.show(apps: s.apps, selectedIndex: s.index)
-        if UserDefaults.standard.object(forKey: PrefKey.hapticsEnabled) as? Bool ?? true {
+        if Self.hapticsEnabled {
             NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
         }
     }
@@ -217,6 +285,7 @@ final class AppSwitcher: NSObject {
               let clicked = s.apps.firstIndex(where: { $0.processIdentifier == pid }) else { return }
         commitTask?.cancel()
         commitTask = nil
+        pendingRelease = false
         if clicked != s.index {
             let app = s.apps.remove(at: clicked)
             let insertAt = clicked > s.index ? s.index : s.index - 1
@@ -225,7 +294,7 @@ final class AppSwitcher: NSObject {
         }
         session = s
         overlay.show(apps: s.apps, selectedIndex: s.index)
-        if UserDefaults.standard.object(forKey: PrefKey.hapticsEnabled) as? Bool ?? true {
+        if Self.hapticsEnabled {
             NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
         }
         let app = s.apps[s.index]
@@ -259,10 +328,7 @@ final class AppSwitcher: NSObject {
         } else {
             // User switched apps some other way (Dock, Cmd-Tab, click); a
             // pending glide commit must not override their choice.
-            session = nil
-            commitTask?.cancel()
-            commitTask = nil
-            overlay.hide()
+            invalidateSession()
         }
     }
 
@@ -276,10 +342,7 @@ final class AppSwitcher: NSObject {
             return
         }
         // The strip contains a dead app now; rebuild it on the next swipe.
-        session = nil
-        commitTask?.cancel()
-        commitTask = nil
-        overlay.hide()
+        invalidateSession()
     }
 
     // MARK: - Session construction

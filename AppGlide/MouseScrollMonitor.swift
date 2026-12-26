@@ -44,8 +44,10 @@ private nonisolated func mouseScrollTapCallback(
 
 /// Modifier + scroll on a Magic Mouse (or any mouse wheel) drives the app
 /// ring and music HUD — the clamshell-mode stand-in for the 3-finger trackpad
-/// swipe. Matching events are consumed so the page behind never scrolls;
-/// everything else passes through untouched.
+/// swipe. The two are separate switches (app switching, music), so either
+/// can be on without the other. Matching events are consumed so the page
+/// behind never scrolls; everything else passes through untouched.
+/// Releasing the modifier is this input's "fingers lifted".
 final class MouseScrollMonitor {
     enum Constants {
         /// Points of accumulated travel per ring step (continuous devices).
@@ -138,6 +140,12 @@ final class MouseScrollMonitor {
             if let tap {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }
+            // The key-up may have gone by while the tap was off.
+            let held = CGEventSource.flagsState(.combinedSessionState)
+                .intersection([.maskAlternate, .maskCommand, .maskControl])
+            if held != MouseScrollModifier.current().flag {
+                modifierReleased()
+            }
             return Unmanaged.passUnretained(event)
         }
         // Handled before the enabled/paused guards so a pin can never leak
@@ -149,7 +157,12 @@ final class MouseScrollMonitor {
         guard type == .scrollWheel else { return Unmanaged.passUnretained(event) }
 
         let defaults = UserDefaults.standard
-        guard defaults.object(forKey: PrefKey.mouseScrollEnabled) as? Bool ?? true,
+        let switchEnabled = defaults.object(forKey: PrefKey.mouseScrollEnabled) as? Bool ?? true
+        // The music HUD's own switch gates this one: off there means off
+        // for every input.
+        let musicEnabled = (defaults.object(forKey: PrefKey.mouseMusicEnabled) as? Bool ?? true)
+            && (defaults.object(forKey: PrefKey.musicHUDEnabled) as? Bool ?? true)
+        guard switchEnabled || musicEnabled,
               !defaults.bool(forKey: PrefKey.isPaused) else {
             resetGesture()
             consumeMomentum = false
@@ -172,9 +185,17 @@ final class MouseScrollMonitor {
         // shift/fn don't disqualify.
         let relevant = event.flags.intersection([.maskAlternate, .maskCommand, .maskControl])
         guard relevant == MouseScrollModifier.current(defaults).flag else {
-            // Also clears the pin in case a flagsChanged was missed while the
-            // tap was disabled.
-            clearModifierPin()
+            // Also covers a flagsChanged missed while the tap was disabled.
+            modifierReleased()
+            resetGesture()
+            consumeMomentum = false
+            return Unmanaged.passUnretained(event)
+        }
+
+        let continuous = event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
+        // A classic wheel can only drive the ring. With switching off it has
+        // no job here, so it scrolls the page as usual.
+        guard continuous || switchEnabled else {
             resetGesture()
             consumeMomentum = false
             return Unmanaged.passUnretained(event)
@@ -187,7 +208,6 @@ final class MouseScrollMonitor {
         lastMatchedAt = now
         consumeMomentum = true
 
-        let continuous = event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
         let ringDelta: Double
         let musicDelta: Double
         if continuous {
@@ -207,14 +227,21 @@ final class MouseScrollMonitor {
 
         if abs(accRing) >= stepDistance,
            abs(accRing) > Constants.dominanceRatio * abs(accMusic) {
-            let direction: SwipeDirection = accRing > 0 ? .right : .left
+            let direction: GestureEvent = accRing > 0 ? .right : .left
             // Carry the remainder so detents stay evenly spaced; verticality
             // is judged per detent, like the trackpad recognizer.
             accRing += accRing > 0 ? -stepDistance : stepDistance
             accMusic = 0
-            setModifierPin()
-            gestureMonitor.dispatch(direction)
-        } else if !musicLatched,
+            // With switching off the detent is still counted, just not
+            // acted on: sideways travel must keep cancelling out vertical
+            // drift exactly as it does when the ring is live, or a sideways
+            // scroll could tip into the music gesture.
+            if switchEnabled {
+                setModifierPin()
+                gestureMonitor.dispatch(direction)
+            }
+        } else if musicEnabled,
+                  !musicLatched,
                   accMusic >= Constants.musicThreshold,
                   abs(accMusic) > Constants.dominanceRatio * abs(accRing) {
             musicLatched = true
@@ -241,9 +268,20 @@ final class MouseScrollMonitor {
         guard pinnedByModifier else { return }
         let relevant = event.flags.intersection([.maskAlternate, .maskCommand, .maskControl])
         if relevant != MouseScrollModifier.current(UserDefaults.standard).flag {
-            clearModifierPin()
-            resetGesture()
+            modifierReleased()
         }
+    }
+
+    /// The modifier is no longer held after this monitor acted on it:
+    /// unpin, and report the release so a lift-to-select browse activates
+    /// its selection — the key coming up is the mouse's lifted fingers.
+    /// The pin doubles as the "we were involved" flag, so an unrelated
+    /// modifier tap never reaches the switcher.
+    private func modifierReleased() {
+        guard pinnedByModifier else { return }
+        clearModifierPin()
+        resetGesture()
+        gestureMonitor.dispatch(.release)
     }
 
     /// While the modifier is held after a step fired, keep the HUD up —

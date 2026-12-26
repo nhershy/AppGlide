@@ -15,6 +15,9 @@ final class SwitcherOverlay {
     var onSelectApp: ((pid_t) -> Void)?
     /// Called with the pid of an icon the user right-clicks in the HUD.
     var onCloseApp: ((pid_t) -> Void)?
+    /// Called when the HUD dismisses itself for something other than a
+    /// switch (the gear button), so the owner can drop a pending selection.
+    var onDismiss: (() -> Void)?
 
     /// True while the HUD is on screen and not faded out — the browsing
     /// window in which a 3-finger click quits the selection.
@@ -138,10 +141,13 @@ final class SwitcherOverlay {
         let stored = UserDefaults.standard.double(forKey: PrefKey.hudDuration)
         var delay: Duration = stored > 0 ? .seconds(stored) : autoHideDelay
         // Never fade out before a pending settle commit fires — the app would
-        // activate "out of nowhere" after the HUD is gone.
-        let focus = FocusDelayPref.seconds()
-        if focus > 0 {
-            delay = max(delay, .seconds(focus + 0.3))
+        // activate "out of nowhere" after the HUD is gone. Lift-to-select
+        // needs no clamp: a pending selection pins the HUD outright.
+        if CommitTrigger.current() == .delay {
+            let focus = FocusDelayPref.seconds()
+            if focus > 0 {
+                delay = max(delay, .seconds(focus + 0.3))
+            }
         }
         HUDAutoHide.shared.requestAutoHide(after: delay)
     }
@@ -166,6 +172,7 @@ final class SwitcherOverlay {
     }
 
     private func openSettings() {
+        onDismiss?()
         hide()
         SettingsWindowController.shared.show()
     }

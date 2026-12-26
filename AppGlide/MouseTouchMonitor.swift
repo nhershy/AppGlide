@@ -5,6 +5,7 @@
 
 import AppKit
 import CoreGraphics
+import IOKit
 
 /// Modifier + a finger resting on the Magic Mouse peeks the HUD — the
 /// clamshell counterpart of 3 fingers resting on the trackpad.
@@ -15,6 +16,11 @@ import CoreGraphics
 /// directly — via dlopen/dlsym, so no build-setting or package changes — and
 /// watches every EXTERNAL multitouch device. Touch data is never parsed;
 /// only the per-frame touch count matters.
+///
+/// "External" is decided by the IORegistry as well as MTDeviceIsBuiltIn: the
+/// private call has been seen answering false for the internal trackpad,
+/// which then got watched as if it were a mouse — modifier + any trackpad
+/// touch peeked the HUD.
 
 private typealias MTDeviceRef = UnsafeMutableRawPointer
 private typealias MTFrameCallback = @convention(c) (
@@ -123,6 +129,8 @@ final class MouseTouchMonitor {
     private var rescanTask: Task<Void, Never>?
     private var wakeObserver: NSObjectProtocol?
     private var lastPeekAt: ContinuousClock.Instant?
+    /// Built-in devices MTDeviceIsBuiltIn got wrong, logged once each.
+    private var loggedMisreportedIDs: Set<UInt64> = []
     private let clock = ContinuousClock()
 
     init(gestureMonitor: GestureMonitor, scrollMonitor: MouseScrollMonitor) {
@@ -186,14 +194,21 @@ final class MouseTouchMonitor {
     private func rescan() {
         guard let api, let listRef = api.createList() else { return }
         let list = listRef.takeRetainedValue()
+        let registryBuiltIns = Self.registryBuiltInIDs()
         var externals: [(device: MTDeviceRef, id: UInt64)] = []
         for i in 0..<CFArrayGetCount(list) {
             guard let raw = CFArrayGetValueAtIndex(list, i) else { continue }
             let device = UnsafeMutableRawPointer(mutating: raw)
-            // The built-in trackpad already streams through OMS/GestureMonitor.
-            if api.isBuiltIn(device) { continue }
             var id: UInt64 = 0
             _ = api.getDeviceID(device, &id)
+            // The built-in trackpad already streams through OMS/GestureMonitor.
+            if api.isBuiltIn(device) { continue }
+            if registryBuiltIns.contains(id) {
+                if loggedMisreportedIDs.insert(id).inserted {
+                    AppLog.log("mouse touch: skipping device id=\(id): MTDeviceIsBuiltIn said external, IORegistry says built-in")
+                }
+                continue
+            }
             externals.append((device, id))
         }
         guard Set(externals.map(\.id)) != startedIDs else { return }
@@ -210,6 +225,28 @@ final class MouseTouchMonitor {
         if !externals.isEmpty {
             keptLists.append(list)
         }
+    }
+
+    /// Multitouch IDs (the same number MTDeviceGetDeviceID returns) of every
+    /// device the IORegistry marks "MT Built-In". Public IOKit only.
+    private static func registryBuiltInIDs() -> Set<UInt64> {
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(
+            kIOMainPortDefault, IOServiceMatching("AppleMultitouchDevice"), &iterator
+        ) == KERN_SUCCESS else { return [] }
+        defer { IOObjectRelease(iterator) }
+        func property(_ service: io_service_t, _ key: String) -> Any? {
+            IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?
+                .takeRetainedValue()
+        }
+        var ids = Set<UInt64>()
+        while case let service = IOIteratorNext(iterator), service != 0 {
+            defer { IOObjectRelease(service) }
+            guard property(service, "MT Built-In") as? Bool == true,
+                  let id = property(service, "Multitouch ID") as? NSNumber else { continue }
+            ids.insert(id.uint64Value)
+        }
+        return ids
     }
 
     private func stopDevices() {

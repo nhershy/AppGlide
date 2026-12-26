@@ -86,7 +86,15 @@ final class MusicController {
         let message: String
     }
 
-    private var cachedArtwork: (persistentID: String, image: NSImage?)?
+    /// Only successful fetches are cached. A streamed track's artwork can
+    /// be unavailable for its first seconds; caching that miss would leave
+    /// the HUD on the placeholder for the whole song.
+    private var cachedArtwork: (persistentID: String, image: NSImage)?
+    /// Retry budget for the track currently missing artwork: bounded, and
+    /// spaced so a burst of refreshes at track change can't spend it at once.
+    private var artworkRetry: (persistentID: String, attempts: Int, last: Date)?
+    private static let maxArtworkAttempts = 8
+    private static let artworkRetrySpacing: TimeInterval = 1
 
     /// setVolume coalescing state — only touched on the main actor.
     private var volumeSendActive = false
@@ -302,18 +310,47 @@ final class MusicController {
     }
 
     /// The slow call — fetched only when the track changes, cached per track.
+    /// Returns nil while the artwork isn't available yet; callers just ask
+    /// again on their next refresh and the retry budget decides whether that
+    /// costs another Apple Event.
     func artwork(for persistentID: String) async -> NSImage? {
         if let cached = cachedArtwork, cached.persistentID == persistentID {
             return cached.image
         }
         guard Self.isMusicRunning else { return nil }
-        let source = "tell application \"Music\" to return raw data of artwork 1 of current track"
-        var image: NSImage?
-        if case .success(let descriptor) = await Self.executeAsync(source) {
-            image = NSImage(data: descriptor.data)
+        var attempts = 0
+        if let retry = artworkRetry, retry.persistentID == persistentID {
+            guard retry.attempts < Self.maxArtworkAttempts,
+                  Date().timeIntervalSince(retry.last) >= Self.artworkRetrySpacing else { return nil }
+            attempts = retry.attempts
         }
-        cachedArtwork = (persistentID, image)
-        return image
+        artworkRetry = (persistentID, attempts + 1, Date())
+        // The ID comes back with the bytes: the track can change between
+        // the caller's refresh and this script, and that artwork must not be
+        // cached under the previous song.
+        let source = """
+        tell application "Music"
+            set t to current track
+            return {persistent ID of t, raw data of artwork 1 of t}
+        end tell
+        """
+        switch await Self.executeAsync(source) {
+        case .success(let descriptor):
+            guard descriptor.atIndex(1)?.stringValue == persistentID else { return nil }
+            if let data = descriptor.atIndex(2)?.data, let image = NSImage(data: data) {
+                cachedArtwork = (persistentID, image)
+                artworkRetry = nil
+                return image
+            }
+            if attempts == 0 {
+                AppLog.log("artwork: no decodable image for the current track yet; retrying")
+            }
+        case .failure(let error):
+            if attempts == 0 {
+                AppLog.log("artwork fetch failed (\(error.code)) \(error.message); retrying")
+            }
+        }
+        return nil
     }
 
     // MARK: - Controls (fire and forget; the poll picks up resulting state)

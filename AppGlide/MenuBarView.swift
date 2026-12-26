@@ -3,43 +3,61 @@
 //  AppGlide
 //
 
-import ServiceManagement
 import SwiftUI
 
+/// The menu holds only what is worth reaching without opening a window: the
+/// pause switch, launch at login, and warnings that appear only while
+/// something is silently getting in the way — a missing permission, or macOS
+/// answering the same swipe. Set-once preferences live in Settings.
 struct MenuBarView: View {
     @AppStorage(PrefKey.isPaused) private var isPaused = false
-    @AppStorage(PrefKey.reverseDirection) private var reverseDirection = false
-    @AppStorage(PrefKey.minimizedAppBehavior) private var minimizedBehavior = MinimizedAppBehavior.restore.rawValue
-    @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
+    @ObservedObject private var setup = SetupMonitor.shared
 
     var body: some View {
-        Toggle("Pause Switching", isOn: $isPaused)
-        Toggle("Invert Swipe Direction", isOn: $reverseDirection)
-        Divider()
-        Picker("Minimized Apps", selection: $minimizedBehavior) {
-            Text("Unminimize on Switch").tag(MinimizedAppBehavior.restore.rawValue)
-            Text("Skip in Switcher").tag(MinimizedAppBehavior.skip.rawValue)
-        }
-        .pickerStyle(.inline)
-        Divider()
-        Toggle("Launch at Login", isOn: $launchAtLogin)
-            .onChange(of: launchAtLogin) { _, enabled in
-                do {
-                    if enabled {
-                        try SMAppService.mainApp.register()
-                    } else {
-                        try SMAppService.mainApp.unregister()
-                    }
-                } catch {
-                    launchAtLogin = SMAppService.mainApp.status == .enabled
-                }
+        Toggle("Pause AppGlide", isOn: $isPaused)
+        LaunchAtLoginToggle("Launch at Login")
+        if !setup.axTrusted {
+            Button {
+                NSWorkspace.shared.open(SetupStatus.accessibilitySettingsURL)
+            } label: {
+                Label("Accessibility Access Needed…", systemImage: "exclamationmark.triangle")
             }
+        }
+        if setup.gestureConflict {
+            // Opens AppGlide's own Settings rather than the Trackpad pane:
+            // the Status row there says which option to change.
+            Button {
+                SettingsWindowController.shared.show()
+            } label: {
+                Label("3-Finger Swipe Conflict…", systemImage: "exclamationmark.triangle")
+            }
+        }
         Divider()
         Button("Settings…") {
             SettingsWindowController.shared.show()
         }
+        .keyboardShortcut(",")
         Button("Quit AppGlide") {
             NSApp.terminate(nil)
         }
+        .keyboardShortcut("q")
     }
+}
+
+/// Menu bar glyphs. The paused one is the same template drawn faint, the
+/// system's own convention for an inactive status item.
+enum MenuBarIcon {
+    static let active = NSImage(named: "MenuBarIcon") ?? NSImage()
+
+    static let paused: NSImage = {
+        let base = active
+        let image = NSImage(size: base.size, flipped: false) { rect in
+            base.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 0.4)
+            return true
+        }
+        // Template rendering keeps the alpha, so the faintness survives the
+        // menu bar's own tinting in light and dark.
+        image.isTemplate = true
+        return image
+    }()
 }

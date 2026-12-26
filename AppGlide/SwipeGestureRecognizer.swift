@@ -4,15 +4,32 @@
 //
 
 import Foundation
-import OpenMultitouchSupport
 
-enum SwipeDirection {
+/// What an input source (trackpad recognizer, mouse scroll, mouse touch)
+/// reports to GestureMonitor.dispatch.
+enum GestureEvent {
     case left
     case right
     case down
     /// Not a swipe: 3 fingers resting on the pad — show the carousel without
     /// stepping, so the user can see the ring before gliding.
     case peek
+    /// The input let go: the fingers lifted off the trackpad, or the mouse
+    /// modifier was released. In lift-to-select mode this is what activates
+    /// the selected app.
+    case release
+    /// A vertical pull (up or down) after at least one step in the same
+    /// touch: back out of the switch and stay in the current app. Also sent
+    /// when a step turns out to have been the start of a four-finger swipe.
+    case cancel
+}
+
+/// One active contact in normalized trackpad coordinates (origin bottom-left).
+/// The recognizer takes these instead of the multitouch package's own type so
+/// it has no dependency on it and can be driven with synthetic frames.
+struct TouchPoint {
+    var x: Float
+    var y: Float
 }
 
 /// Detects 3-finger horizontal swipe steps from raw multitouch frames.
@@ -28,6 +45,10 @@ enum SwipeDirection {
 /// toward the threshold — but firing requires that 3 fingers were down, so a
 /// plain 2-finger scroll can never trigger, and a scroll that only later gains
 /// a third finger has its tally reset before it can fire.
+///
+/// Every touch that had 3 fingers down ends with exactly one `.release`,
+/// whatever happened in between — the lift is tracked apart from the swipe
+/// state so a latched failure still reports it.
 struct SwipeGestureRecognizer {
     enum Constants {
         static let requiredFingers = 3
@@ -47,11 +68,15 @@ struct SwipeGestureRecognizer {
         static let downwardYSign: Float = -1
         /// Tolerated duration of a momentary finger dropout mid-gesture; also
         /// the longest a 2-finger lead-in still counts as a staggered landing
-        /// rather than a scroll.
+        /// rather than a scroll, and how long fewer than 3 fingers may remain
+        /// before the touch counts as released.
         static let fingerGrace: Duration = .milliseconds(120)
-        /// 3 fingers resting this long fires .peek. Zero = the first frame
-        /// they're all down (a 3-finger tap will flash the HUD; accepted).
-        static let peekDelay: Duration = .zero
+        /// 3 fingers resting this long fires .peek. Not zero: four fingers
+        /// never land in the same frame, so a four-finger swipe (macOS's
+        /// desktop gesture once it is moved off three) passes through "3
+        /// down" on its way, and an instant peek would flash the carousel
+        /// on every one of them. Short enough to still feel immediate.
+        static let peekDelay: Duration = .milliseconds(80)
         /// While fingers stay down, .peek repeats at this cadence so the HUD's
         /// auto-hide keeps getting extended for the duration of the hold.
         static let peekRepeat: Duration = .milliseconds(500)
@@ -75,7 +100,11 @@ struct SwipeGestureRecognizer {
     private var graceDeadline: ContinuousClock.Instant?
     private var threeFingersSince: ContinuousClock.Instant?
     private var lastPeekAt: ContinuousClock.Instant?
-    private let clock = ContinuousClock()
+    /// 3+ fingers have been down this touch and no .release has gone out yet.
+    private var liftArmed = false
+    /// Set when the count drops below 3 while armed; passing it is a release
+    /// even though a finger or two still rest on the pad.
+    private var liftDeadline: ContinuousClock.Instant?
 
     /// User-tunable thresholds (Settings window); Constants hold the defaults.
     private var firstStepDistance: Float {
@@ -88,13 +117,37 @@ struct SwipeGestureRecognizer {
         return value > 0 ? Float(value) : Constants.continuationThreshold
     }
 
-    mutating func consume(_ frame: [OMSTouchData]) -> SwipeDirection? {
-        let active = frame.filter { $0.state == .touching || $0.state == .making }
-        let count = active.count
+    /// `touches` are the contacts currently on the pad; `now` is injectable
+    /// so the state machine can be replayed deterministically.
+    mutating func consume(
+        _ touches: [TouchPoint],
+        now: ContinuousClock.Instant = .now
+    ) -> GestureEvent? {
+        let count = touches.count
 
         if count == 0 {
+            let lifted = liftArmed
             reset()
-            return nil
+            return lifted ? .release : nil
+        }
+
+        if count >= Constants.requiredFingers {
+            liftArmed = true
+            liftDeadline = nil
+        } else if liftArmed {
+            if let deadline = liftDeadline {
+                if now > deadline {
+                    // Two fingers lifted and one stayed (to move the pointer,
+                    // say): the 3-finger touch is over. The swipe state
+                    // machine reaches the same verdict on this frame.
+                    liftArmed = false
+                    liftDeadline = nil
+                    state = .failed
+                    return .release
+                }
+            } else {
+                liftDeadline = now + Constants.fingerGrace
+            }
         }
 
         switch state {
@@ -103,10 +156,10 @@ struct SwipeGestureRecognizer {
                 state = .failed
             } else if count >= 2 {
                 state = .tracking
-                trackingStart = clock.now
+                trackingStart = now
                 sawRequiredFingers = count == Constants.requiredFingers
-                prevMeanX = mean(active.map(\.position.x))
-                prevMeanY = mean(active.map(\.position.y))
+                prevMeanX = mean(touches.map(\.x))
+                prevMeanY = mean(touches.map(\.y))
                 prevCount = count
                 accX = 0
                 accY = 0
@@ -116,15 +169,25 @@ struct SwipeGestureRecognizer {
         case .tracking:
             if count > Constants.requiredFingers {
                 state = .failed
+                // A fourth finger this soon after the third is the tail of a
+                // staggered four-finger landing: someone else's gesture. A
+                // fast flick can get a step out before that finger registers,
+                // so take the step back. A later extra contact (a palm, a
+                // thumb during a 3-finger click) only freezes the glide, as
+                // it always has — cancelling there would end the browse under
+                // a click-to-quit and let the click through.
+                if hasFired, let since = threeFingersSince, now - since <= Constants.fingerGrace {
+                    return .cancel
+                }
                 return nil
             }
             if count == 1 {
                 // Mid-lift with one finger left: pause, fail once grace expires.
                 prevCount = 1
                 if let deadline = graceDeadline {
-                    if clock.now > deadline { state = .failed }
+                    if now > deadline { state = .failed }
                 } else {
-                    graceDeadline = clock.now + Constants.fingerGrace
+                    graceDeadline = now + Constants.fingerGrace
                 }
                 return nil
             }
@@ -135,7 +198,7 @@ struct SwipeGestureRecognizer {
                     sawRequiredFingers = true
                     // A long 2-finger lead-in was a scroll, not a staggered
                     // landing — its travel must not count toward the swipe.
-                    if let start = trackingStart, clock.now - start > Constants.fingerGrace {
+                    if let start = trackingStart, now - start > Constants.fingerGrace {
                         accX = 0
                         accY = 0
                     }
@@ -143,17 +206,17 @@ struct SwipeGestureRecognizer {
             } else if sawRequiredFingers {
                 // A finger lifted: keep accumulating within the grace window.
                 if let deadline = graceDeadline {
-                    if clock.now > deadline {
+                    if now > deadline {
                         state = .failed
                         return nil
                     }
                 } else {
-                    graceDeadline = clock.now + Constants.fingerGrace
+                    graceDeadline = now + Constants.fingerGrace
                 }
             }
 
-            let meanX = mean(active.map(\.position.x))
-            let meanY = mean(active.map(\.position.y))
+            let meanX = mean(touches.map(\.x))
+            let meanY = mean(touches.map(\.y))
             // Deltas are only valid between consecutive frames with the same
             // finger count; a count change shifts the mean without real motion.
             if prevCount == count {
@@ -166,24 +229,30 @@ struct SwipeGestureRecognizer {
 
             guard sawRequiredFingers else { return nil }
             if count == Constants.requiredFingers {
-                threeFingersSince = threeFingersSince ?? clock.now
+                threeFingersSince = threeFingersSince ?? now
             }
             if abs(accY) > Constants.verticalAbort,
                abs(accX) <= Constants.dominanceRatio * abs(accY) {
-                // Vertical gesture. Downward-dominant fires .down once;
-                // upward (or diagonal mush) belongs to Mission Control — fail
-                // silently. Either way latch .failed so neither horizontal
-                // steps nor a second .down can fire until every touch lifts.
-                let firesDown = !hasFired
-                    && Constants.downwardYSign * accY >= Constants.downThreshold
-                    && abs(accY) > Constants.dominanceRatio * abs(accX)
+                // Vertical gesture. Either way latch .failed so neither
+                // horizontal steps nor a second vertical event can fire until
+                // every touch lifts.
                 state = .failed
+                let verticalDominant = abs(accY) > Constants.dominanceRatio * abs(accX)
+                if hasFired {
+                    // After a step, a clear pull up or down backs out of the
+                    // switch. Diagonal mush only freezes the glide.
+                    return verticalDominant ? .cancel : nil
+                }
+                // Before any step: downward-dominant fires .down once; upward
+                // belongs to Mission Control — fail silently.
+                let firesDown = verticalDominant
+                    && Constants.downwardYSign * accY >= Constants.downThreshold
                 return firesDown ? .down : nil
             } else {
                 let threshold = hasFired ? glideStepDistance : firstStepDistance
                 if abs(accX) >= threshold,
                    abs(accX) > Constants.dominanceRatio * abs(accY) {
-                    let direction: SwipeDirection = accX < 0 ? .left : .right
+                    let direction: GestureEvent = accX < 0 ? .left : .right
                     // Keep the remainder so detents stay evenly spaced during
                     // a continuous glide; verticality is judged per segment.
                     accX += accX < 0 ? threshold : -threshold
@@ -195,9 +264,9 @@ struct SwipeGestureRecognizer {
                 // the carousel (and keeps it alive for the duration of the hold).
                 if count == Constants.requiredFingers,
                    let since = threeFingersSince,
-                   clock.now - since >= Constants.peekDelay,
-                   lastPeekAt.map({ clock.now - $0 >= Constants.peekRepeat }) ?? true {
-                    lastPeekAt = clock.now
+                   now - since >= Constants.peekDelay,
+                   lastPeekAt.map({ now - $0 >= Constants.peekRepeat }) ?? true {
+                    lastPeekAt = now
                     return .peek
                 }
             }

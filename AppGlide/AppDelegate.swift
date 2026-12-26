@@ -16,6 +16,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var mouseTouchMonitor: MouseTouchMonitor?
     private var clickCloseMonitor: ClickCloseMonitor?
     private var trustPollTask: Task<Void, Never>?
+    private var menuObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let defaults = UserDefaults.standard
@@ -38,6 +39,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             startTrustPolling()
         }
         reconcileLoginItem()
+        // Both can change behind the app's back (System Settings); re-read
+        // them whenever a menu opens so the menu never shows a stale answer.
+        menuObserver = NotificationCenter.default.addObserver(
+            forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                SetupMonitor.shared.refresh()
+                LaunchAtLogin.shared.refresh()
+            }
+        }
 
         let switcher = AppSwitcher()
         let monitor = GestureMonitor(switcher: switcher)
@@ -68,6 +79,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // after launch.
         mouseScrollMonitor?.start()
         clickCloseMonitor?.start()
+        SetupMonitor.shared.refresh()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -91,6 +103,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.mouseScrollMonitor?.start()
             self.clickCloseMonitor?.start()
             self.appSwitcher?.accessibilityTrustDidChange()
+            SetupMonitor.shared.refresh()
             self.trustPollTask = nil
         }
     }
