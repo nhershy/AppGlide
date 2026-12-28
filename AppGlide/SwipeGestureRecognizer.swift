@@ -18,9 +18,10 @@ enum GestureEvent {
     /// modifier was released. In lift-to-select mode this is what activates
     /// the selected app.
     case release
-    /// A vertical pull (up or down) after at least one step in the same
-    /// touch: back out of the switch and stay in the current app. Also sent
-    /// when a step turns out to have been the start of a four-finger swipe.
+    /// A vertical pull (up or down) after at least one step, in the same
+    /// touch or in the stroke before a re-grab: back out of the switch and
+    /// stay in the current app. Also sent when a step turns out to have
+    /// been the start of a four-finger swipe.
     case cancel
 }
 
@@ -118,9 +119,13 @@ struct SwipeGestureRecognizer {
     }
 
     /// `touches` are the contacts currently on the pad; `now` is injectable
-    /// so the state machine can be replayed deterministically.
+    /// so the state machine can be replayed deterministically. `browseOpen`
+    /// says a selection is already waiting to activate (an earlier stroke
+    /// stepped the ring and its switch is on hold): a vertical pull then
+    /// cancels even though this touch has not stepped yet.
     mutating func consume(
         _ touches: [TouchPoint],
+        browseOpen: Bool = false,
         now: ContinuousClock.Instant = .now
     ) -> GestureEvent? {
         let count = touches.count
@@ -238,8 +243,9 @@ struct SwipeGestureRecognizer {
                 // every touch lifts.
                 state = .failed
                 let verticalDominant = abs(accY) > Constants.dominanceRatio * abs(accX)
-                if hasFired {
-                    // After a step, a clear pull up or down backs out of the
+                if hasFired || browseOpen {
+                    // After a step — in this touch, or in the stroke before
+                    // a re-grab — a clear pull up or down backs out of the
                     // switch. Diagonal mush only freezes the glide.
                     return verticalDominant ? .cancel : nil
                 }

@@ -19,6 +19,7 @@ nonisolated enum PrefKey {
     /// Not "activationMode": that key belonged to a removed feature and can
     /// still hold a stale value in existing plists.
     static let commitTrigger = "commitTrigger"
+    static let regrabWindow = "regrabWindow"
     static let hudDuration = "hudDuration"
     static let hapticsEnabled = "hapticsEnabled"
     static let excludedBundleIDs = "excludedBundleIDs"
@@ -78,6 +79,19 @@ nonisolated enum FocusDelayPref {
         // object(forKey:), not double(forKey:) — a stored 0 is a legitimate
         // value ("instant"), not "unset".
         max(0, (defaults.object(forKey: PrefKey.focusDelay) as? Double) ?? defaultSeconds)
+    }
+}
+
+/// CommitTrigger.release, trackpad only: how long a lift waits before it
+/// switches, so the fingers can come back down for another stroke when one
+/// pass across the pad doesn't reach the app. 0 = off (switch on the lift).
+/// Shared by AppSwitcher (the wait) and SettingsView (slider default).
+nonisolated enum RegrabPref {
+    static let defaultSeconds: Double = 0.4
+
+    static func seconds(_ defaults: UserDefaults = .standard) -> Double {
+        // object(forKey:), not double(forKey:) — a stored 0 means "off".
+        max(0, (defaults.object(forKey: PrefKey.regrabWindow) as? Double) ?? defaultSeconds)
     }
 }
 
@@ -184,18 +198,28 @@ final class GestureMonitor {
             .filter { $0.state == .touching || $0.state == .making }
             .map { TouchPoint(x: $0.position.x, y: $0.position.y) }
         trackpadFingersDown = active.count
-        guard let event = recognizer.consume(active) else { return }
+        // Three fingers back on the pad while the last lift is still waiting
+        // to switch: hold it, the browse goes on. Same count that arms the
+        // recognizer's .release, so this touch is certain to end in one —
+        // and the browse is open again for stop() in the meantime.
+        if active.count >= SwipeGestureRecognizer.Constants.requiredFingers,
+           switcher.holdPendingRelease() {
+            trackpadGlideOpen = true
+        }
+        guard let event = recognizer.consume(active, browseOpen: switcher.hasPendingRelease) else { return }
         switch event {
         case .left, .right: trackpadGlideOpen = true
         case .release, .cancel: trackpadGlideOpen = false
         case .down, .peek: break
         }
-        dispatch(event)
+        dispatch(event, fromTrackpad: true)
     }
 
     /// Shared routing for every input source (trackpad recognizer, mouse
     /// scroll): applies the pause/music/invert prefs in exactly one place.
-    func dispatch(_ event: GestureEvent) {
+    /// `fromTrackpad` marks a release as a finger lift, the only kind that
+    /// waits for a re-grab; the mouse's modifier release switches at once.
+    func dispatch(_ event: GestureEvent, fromTrackpad: Bool = false) {
         // Endings run ahead of the pause and Mission Control guards: a
         // browse that is already open must always be able to close, or its
         // pending selection (and the HUD pin it holds) would be stranded.
@@ -212,7 +236,7 @@ final class GestureMonitor {
                 // app underneath it would yank them back out.
                 switcher.cancelBrowse(feedback: false)
             } else {
-                switcher.commitOnRelease()
+                switcher.commitOnRelease(waitForRegrab: fromTrackpad)
             }
             return
         }

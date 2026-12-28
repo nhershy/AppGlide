@@ -44,8 +44,10 @@ final class AppSwitcher: NSObject {
     private var commitTask: Task<Void, Never>?
     /// Lift-to-select: the cursor has moved and is waiting for the input to
     /// let go (fingers lift / modifier release) before anything activates.
-    /// While set, both HUDs stay pinned, so a selection that is about to be
-    /// raised is always on screen — pending implies visible.
+    /// Stays set through the re-grab wait that follows a trackpad lift —
+    /// commitTask is that wait's timer, and is non-nil in this mode only
+    /// then. While set, both HUDs stay pinned, so a selection that is about
+    /// to be raised is always on screen — pending implies visible.
     private var pendingRelease = false {
         didSet {
             guard pendingRelease != oldValue else { return }
@@ -183,12 +185,45 @@ final class AppSwitcher: NSObject {
         }
     }
 
-    /// The input let go. In lift-to-select mode this is the moment the
-    /// selection activates; otherwise nothing is waiting and it's a no-op.
-    func commitOnRelease() {
+    /// The input let go. In lift-to-select mode this is what activates the
+    /// selection; otherwise nothing is waiting and it's a no-op.
+    ///
+    /// `waitForRegrab` (a trackpad lift) defers the activation by the
+    /// re-grab window: one stroke across the pad can't reach far down a
+    /// long ring, and the lift between two strokes must not switch. The
+    /// selection stays pending — HUD pinned, cancel and click-to-quit live —
+    /// until the window runs out or holdPendingRelease() stops it.
+    func commitOnRelease(waitForRegrab: Bool = false) {
         guard pendingRelease else { return }
-        pendingRelease = false
-        commitSelection()
+        let window = waitForRegrab ? RegrabPref.seconds() : 0
+        commitTask?.cancel()
+        commitTask = nil
+        guard window > 0 else {
+            commitSelection()
+            return
+        }
+        commitTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(window))
+            guard !Task.isCancelled, let self else { return }
+            if MissionControlDetector.isActive() {
+                // Same rule as the lift itself: never raise an app under
+                // Mission Control.
+                self.cancelBrowse(feedback: false)
+            } else {
+                self.commitSelection()
+            }
+        }
+    }
+
+    /// Three fingers are back on the trackpad. If the last lift is still
+    /// inside its re-grab window, stop the clock: the browse continues and
+    /// this touch's own lift decides. Returns whether there was one to hold.
+    func holdPendingRelease() -> Bool {
+        guard pendingRelease, commitTask != nil else { return false }
+        commitTask?.cancel()
+        commitTask = nil
+        AppLog.log("re-grab: fingers back down, switch held")
+        return true
     }
 
     /// Back out of an uncommitted browse: the cursor returns to the app
@@ -304,6 +339,8 @@ final class AppSwitcher: NSObject {
 
     private func commitSelection() {
         commitTask = nil
+        // Whatever was waiting on a release is being settled right here.
+        pendingRelease = false
         guard let s = session, s.apps.indices.contains(s.index) else { return }
         let app = s.apps[s.index]
         guard !app.isTerminated,

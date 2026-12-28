@@ -31,12 +31,13 @@ final class SettingsWindowController {
 /// center index so untouched settings render with the knob centered. Center
 /// elements must match the engine defaults (SwipeGestureRecognizer.Constants,
 /// MouseScrollMonitor.Constants.stepDistance, FocusDelayPref.defaultSeconds,
-/// AppSwitcher.Constants.overlayHideDelay).
+/// RegrabPref.defaultSeconds, AppSwitcher.Constants.overlayHideDelay).
 private enum SliderCatalog {
     static let swipeDistance: [Double] = [0.04, 0.05, 0.06, 0.07, 0.08, 0.09, 0.10, 0.11, 0.12]
     static let glideStep: [Double] = [0.06, 0.07, 0.08, 0.09, 0.10, 0.11, 0.12, 0.13, 0.14]
     static let mouseStep: [Double] = [60, 75, 90, 105, 120, 135, 150, 165, 180]
     static let focusDelay: [Double] = [0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5]
+    static let regrabWindow: [Double] = [0, 0.2, 0.3, 0.4, 0.5, 0.6, 0.8]
     static let hudDuration: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0, 6.0]
 }
 
@@ -48,6 +49,7 @@ struct SettingsView: View {
     @AppStorage(PrefKey.glideStepDistance) private var glideStepDistance = 0.10
     @AppStorage(PrefKey.commitTrigger) private var commitTrigger = CommitTrigger.release.rawValue
     @AppStorage(PrefKey.focusDelay) private var focusDelay = FocusDelayPref.defaultSeconds
+    @AppStorage(PrefKey.regrabWindow) private var regrabWindow = RegrabPref.defaultSeconds
     @AppStorage(PrefKey.hudDuration) private var hudDuration = 1.5
     @AppStorage(PrefKey.hapticsEnabled) private var hapticsEnabled = true
     @AppStorage(PrefKey.musicHUDEnabled) private var musicHUDEnabled = true
@@ -144,10 +146,20 @@ struct SettingsView: View {
                         minLabel: "Instant",
                         maxLabel: "Slow"
                     )
+                } else {
+                    NotchedSlider(
+                        title: "Wait for another swipe",
+                        subtitle: "After you lift, the switch waits this long. Put three fingers back down in that time to keep swiping toward an app further along.",
+                        values: SliderCatalog.regrabWindow,
+                        value: $regrabWindow,
+                        format: { $0 < 0.05 ? "Off" : String(format: "%.1f s", $0) },
+                        minLabel: "Off",
+                        maxLabel: "Long"
+                    )
                 }
                 Text(commitTrigger == CommitTrigger.delay.rawValue
                     ? "To back out, pull up or down on the trackpad mid-glide, before the delay runs out."
-                    : "Nothing is raised while you browse. With a mouse, letting go of the modifier key counts as the lift. To back out, pull up or down on the trackpad before lifting.")
+                    : "Nothing is raised while you browse. With a mouse, letting go of the modifier key counts as the lift, and switches right away. To back out, pull up or down on the trackpad before the switch happens.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Toggle("Invert swipe direction", isOn: $reverseDirection)
